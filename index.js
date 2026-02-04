@@ -14,10 +14,8 @@
  * 5. Proxy uses JWT for all GitBook MCP requests
  *
  * Usage:
- *   1. Set environment variables (see .env.example)
- *   2. Run: npm start
- *   3. Open the authorization URL in your browser
- *   4. Configure Cursor/Claude to use: http://localhost:3333
+ *   HTTP mode: npm start
+ *   Stdio mode: node index.js --stdio
  *
  * @see https://github.com/your-username/gitbook-mcp-proxy
  */
@@ -29,12 +27,36 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const { exec } = require('child_process');
+const readline = require('readline');
+
+// Parse command-line arguments
+const args = process.argv.slice(2);
+const USE_STDIO = args.includes('--stdio');
 
 // Configuration from environment variables
 const BACKEND_AUTH_URL = process.env.BACKEND_AUTH_URL || 'https://your-backend.com';
 const GITBOOK_MCP_URL = process.env.GITBOOK_MCP_URL || 'https://your-docs.gitbook.io/~gitbook/mcp';
-const LOCAL_PORT = process.env.MCP_PROXY_PORT || 3333;
+const PREFERRED_PORT = parseInt(process.env.MCP_PROXY_PORT || '3333');
 const MAX_REDIRECTS = 5; // Maximum number of redirects to follow
+
+let LOCAL_PORT = PREFERRED_PORT; // Will be updated if port is in use
+
+/**
+ * Logging wrapper that respects transport mode
+ * In stdio mode, all logs go to stderr to keep stdout clean for JSON-RPC
+ */
+const log = {
+  info: (...args) => {
+    if (USE_STDIO) {
+      console.error(...args);
+    } else {
+      log.info(...args);
+    }
+  },
+  error: (...args) => {
+    console.error(...args);
+  }
+};
 
 // Validate required environment variables
 if (!process.env.BACKEND_AUTH_URL) {
@@ -178,16 +200,16 @@ function saveToken(token, expires, ldCookieValue) {
     };
 
     fs.writeFileSync(TOKEN_FILE, JSON.stringify(storageData, null, 2), 'utf8');
-    console.log(`[Storage] ✓ Credentials saved to: ${TOKEN_FILE}`);
-    console.log(`[Storage]   • Location: ${CONFIG_DIR}`);
-    console.log(`[Storage]   • Encryption: AES-256-GCM`);
-    console.log(`[Storage]   • File permissions: 0600 (owner read/write only)`);
+    log.info(`[Storage] ✓ Credentials saved to: ${TOKEN_FILE}`);
+    log.info(`[Storage]   • Location: ${CONFIG_DIR}`);
+    log.info(`[Storage]   • Encryption: AES-256-GCM`);
+    log.info(`[Storage]   • File permissions: 0600 (owner read/write only)`);
 
     // Set restrictive permissions (owner read/write only)
     try {
       fs.chmodSync(TOKEN_FILE, 0o600);
     } catch (e) {
-      console.log(`[Storage]   • Warning: Could not set restrictive permissions (${e.message})`);
+      log.info(`[Storage]   • Warning: Could not set restrictive permissions (${e.message})`);
     }
   } catch (error) {
     console.error(`[Storage] ✗ Failed to save credentials: ${error.message}`);
@@ -201,7 +223,7 @@ function saveToken(token, expires, ldCookieValue) {
 function loadToken() {
   try {
     if (!fs.existsSync(TOKEN_FILE)) {
-      console.log('[Storage] No saved credentials found');
+      log.info('[Storage] No saved credentials found');
       return false;
     }
 
@@ -228,8 +250,8 @@ function loadToken() {
 
     // Check if token is expired
     if (expiresMs <= now) {
-      console.log('[Storage] ✗ Saved credentials expired');
-      console.log(`[Storage]   • Expired: ${new Date(expiresMs).toISOString()}`);
+      log.info('[Storage] ✗ Saved credentials expired');
+      log.info(`[Storage]   • Expired: ${new Date(expiresMs).toISOString()}`);
       // Delete expired token
       fs.unlinkSync(TOKEN_FILE);
       return false;
@@ -244,18 +266,18 @@ function loadToken() {
     const daysUntilExpiry = Math.floor(expiresIn / (1000 * 60 * 60 * 24));
     const hoursUntilExpiry = Math.floor((expiresIn % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60));
 
-    console.log('[Storage] ✓ Loaded saved credentials');
-    console.log(`[Storage]   • Location: ${CONFIG_DIR}`);
-    console.log(`[Storage]   • Encryption: AES-256-GCM (decrypted successfully)`);
-    console.log(`[Storage]   • Token expires: ${tokenExpires.toISOString()}`);
-    console.log(`[Storage]   • Valid for: ${daysUntilExpiry} days, ${hoursUntilExpiry} hours`);
-    console.log(`[Storage]   • Saved at: ${new Date(tokenData.saved_at).toISOString()}`);
-    console.log(`[Storage]   • Original session: ${tokenData.session_id}`);
+    log.info('[Storage] ✓ Loaded saved credentials');
+    log.info(`[Storage]   • Location: ${CONFIG_DIR}`);
+    log.info(`[Storage]   • Encryption: AES-256-GCM (decrypted successfully)`);
+    log.info(`[Storage]   • Token expires: ${tokenExpires.toISOString()}`);
+    log.info(`[Storage]   • Valid for: ${daysUntilExpiry} days, ${hoursUntilExpiry} hours`);
+    log.info(`[Storage]   • Saved at: ${new Date(tokenData.saved_at).toISOString()}`);
+    log.info(`[Storage]   • Original session: ${tokenData.session_id}`);
 
     if (ldCookie) {
       const ldData = JSON.parse(ldCookie);
       const flagCount = Object.keys(ldData.launchdarkly || {}).length;
-      console.log(`[Storage]   • LaunchDarkly flags: ${flagCount} flags`);
+      log.info(`[Storage]   • LaunchDarkly flags: ${flagCount} flags`);
     }
 
     // Resolve auth promise since we have a valid token
@@ -265,8 +287,8 @@ function loadToken() {
     const refreshIn = expiresMs - now - (60 * 60 * 1000);
     if (refreshIn > 0) {
       setTimeout(() => {
-        console.log('[Auth] ⚠ Token approaching expiration. Please re-authorize:');
-        console.log(`[Auth] ${BACKEND_AUTH_URL}/api/gitbook/mcp-authorize?session=${sessionId}&callback=http://localhost:${LOCAL_PORT}/callback`);
+        log.info('[Auth] ⚠ Token approaching expiration. Please re-authorize:');
+        log.info(`[Auth] ${BACKEND_AUTH_URL}/api/gitbook/mcp-authorize?session=${sessionId}&callback=http://localhost:${LOCAL_PORT}/callback`);
         openBrowser(`${BACKEND_AUTH_URL}/api/gitbook/mcp-authorize?session=${sessionId}&callback=http://localhost:${LOCAL_PORT}/callback`);
       }, refreshIn);
     }
@@ -294,10 +316,10 @@ function openBrowser(url) {
 
   exec(`${command} "${url}"`, (error) => {
     if (error) {
-      console.log('[Browser] ✗ Could not auto-open browser');
-      console.log('[Browser]   Please open manually:', url);
+      log.info('[Browser] ✗ Could not auto-open browser');
+      log.info('[Browser]   Please open manually:', url);
     } else {
-      console.log('[Browser] ✓ Opening authorization URL in browser...');
+      log.info('[Browser] ✓ Opening authorization URL in browser...');
     }
   });
 }
@@ -354,40 +376,40 @@ function handleCallback(req, res) {
   const daysUntilExpiry = Math.floor(expiresIn / (1000 * 60 * 60 * 24));
   const hoursUntilExpiry = Math.floor((expiresIn % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60));
 
-  console.log('[Auth] ✓ Token received successfully');
-  console.log('[Auth]   Details:');
-  console.log(`[Auth]   • Session ID: ${sessionId}`);
-  console.log(`[Auth]   • JWT token length: ${token.length} bytes`);
-  console.log(`[Auth]   • Expires: ${tokenExpires.toISOString()}`);
-  console.log(`[Auth]   • Valid for: ${daysUntilExpiry} days, ${hoursUntilExpiry} hours`);
-  console.log(`[Auth]   • Token will be sent as:`);
-  console.log(`[Auth]     - Query param: ?jwt_token=...`);
-  console.log(`[Auth]     - Cookie: gitbook-visitor-token=...`);
+  log.info('[Auth] ✓ Token received successfully');
+  log.info('[Auth]   Details:');
+  log.info(`[Auth]   • Session ID: ${sessionId}`);
+  log.info(`[Auth]   • JWT token length: ${token.length} bytes`);
+  log.info(`[Auth]   • Expires: ${tokenExpires.toISOString()}`);
+  log.info(`[Auth]   • Valid for: ${daysUntilExpiry} days, ${hoursUntilExpiry} hours`);
+  log.info(`[Auth]   • Token will be sent as:`);
+  log.info(`[Auth]     - Query param: ?jwt_token=...`);
+  log.info(`[Auth]     - Cookie: gitbook-visitor-token=...`);
 
   if (ldCookie) {
     const ldData = JSON.parse(ldCookie);
     const flagCount = Object.keys(ldData.launchdarkly || {}).length;
-    console.log(`[Auth]   • LaunchDarkly flags: ${flagCount} flags received`);
-    console.log(`[Auth]     - Cookie: gitbook-visitor-public-launchdarkly=...`);
-    console.log(`[Auth]     - Cookie size: ${ldCookie.length} bytes`);
+    log.info(`[Auth]   • LaunchDarkly flags: ${flagCount} flags received`);
+    log.info(`[Auth]     - Cookie: gitbook-visitor-public-launchdarkly=...`);
+    log.info(`[Auth]     - Cookie size: ${ldCookie.length} bytes`);
   } else {
-    console.log(`[Auth]   • LaunchDarkly flags: none (will use defaults)`);
+    log.info(`[Auth]   • LaunchDarkly flags: none (will use defaults)`);
   }
 
-  console.log('[Auth]   Security:');
-  console.log(`[Auth]   • Authenticated from: ${new URL(BACKEND_AUTH_URL).hostname}`);
-  console.log(`[Auth]   • Token generated server-side (not stored locally)`);
-  console.log(`[Auth]   • OAuth callback to: localhost only`);
-  console.log(`[Auth]   • Forwarding to: ${GITBOOK_MCP_URL.replace(/^https?:\/\//, '')}`);
-  console.log(`[Auth]   • Transport: HTTPS (secure)`);
+  log.info('[Auth]   Security:');
+  log.info(`[Auth]   • Authenticated from: ${new URL(BACKEND_AUTH_URL).hostname}`);
+  log.info(`[Auth]   • Token generated server-side (not stored locally)`);
+  log.info(`[Auth]   • OAuth callback to: localhost only`);
+  log.info(`[Auth]   • Forwarding to: ${GITBOOK_MCP_URL.replace(/^https?:\/\//, '')}`);
+  log.info(`[Auth]   • Transport: HTTPS (secure)`);
 
 
   // Schedule refresh before expiration (refresh 1 hour before expiry)
   const refreshIn = tokenExpires.getTime() - Date.now() - (60 * 60 * 1000);
   if (refreshIn > 0) {
     setTimeout(() => {
-      console.log('[Auth] Token approaching expiration. Please re-authorize:');
-      console.log(`[Auth] ${BACKEND_AUTH_URL}/api/gitbook/mcp-authorize?session=${sessionId}&callback=http://localhost:${LOCAL_PORT}/callback`);
+      log.info('[Auth] Token approaching expiration. Please re-authorize:');
+      log.info(`[Auth] ${BACKEND_AUTH_URL}/api/gitbook/mcp-authorize?session=${sessionId}&callback=http://localhost:${LOCAL_PORT}/callback`);
     }, refreshIn);
   }
 
@@ -425,8 +447,8 @@ function makeRequest(options, body, requestId, redirectCount = 0) {
         }
 
         const redirectUrl = proxyRes.headers.location;
-        console.log(`  [${requestId}] ← Redirect ${statusCode}: ${redirectUrl}`);
-        console.log(`  [${requestId}] Following redirect (${redirectCount + 1}/${MAX_REDIRECTS})`);
+        log.info(`  [${requestId}] ← Redirect ${statusCode}: ${redirectUrl}`);
+        log.info(`  [${requestId}] Following redirect (${redirectCount + 1}/${MAX_REDIRECTS})`);
 
         // Parse redirect URL
         const parsedRedirect = new URL(redirectUrl, `https://${options.hostname}`);
@@ -454,20 +476,20 @@ function makeRequest(options, body, requestId, redirectCount = 0) {
       }
 
       // Not a redirect - this is the final response
-      console.log(`  [${requestId}] ← GitBook responded: ${statusCode}`);
+      log.info(`  [${requestId}] ← GitBook responded: ${statusCode}`);
 
       // Log interesting response headers
       if (proxyRes.headers['content-type']) {
-        console.log(`    • Content-Type: ${proxyRes.headers['content-type']}`);
+        log.info(`    • Content-Type: ${proxyRes.headers['content-type']}`);
       }
       if (proxyRes.headers['content-length']) {
-        console.log(`    • Content-Length: ${proxyRes.headers['content-length']} bytes`);
+        log.info(`    • Content-Length: ${proxyRes.headers['content-length']} bytes`);
       }
       if (proxyRes.headers['set-cookie']) {
-        console.log(`    • Set-Cookie headers: ${Array.isArray(proxyRes.headers['set-cookie']) ? proxyRes.headers['set-cookie'].length : 1}`);
+        log.info(`    • Set-Cookie headers: ${Array.isArray(proxyRes.headers['set-cookie']) ? proxyRes.headers['set-cookie'].length : 1}`);
       }
       if (redirectCount > 0) {
-        console.log(`    • Final response after ${redirectCount} redirect(s)`);
+        log.info(`    • Final response after ${redirectCount} redirect(s)`);
       }
 
       resolve(proxyRes);
@@ -484,6 +506,295 @@ function makeRequest(options, body, requestId, redirectCount = 0) {
     }
 
     proxyReq.end();
+  });
+}
+
+/**
+ * Find an available port starting from the preferred port
+ */
+function findAvailablePort(startPort, maxAttempts = 10) {
+  return new Promise((resolve, reject) => {
+    let currentPort = startPort;
+    let attempts = 0;
+
+    function tryPort() {
+      if (attempts >= maxAttempts) {
+        reject(new Error(`Could not find available port after ${maxAttempts} attempts`));
+        return;
+      }
+
+      const testServer = http.createServer();
+
+      testServer.once('error', (err) => {
+        if (err.code === 'EADDRINUSE') {
+          console.error(`[Server] Port ${currentPort} is in use, trying ${currentPort + 1}...`);
+          currentPort++;
+          attempts++;
+          tryPort();
+        } else {
+          reject(err);
+        }
+      });
+
+      testServer.once('listening', () => {
+        testServer.close(() => {
+          resolve(currentPort);
+        });
+      });
+
+      testServer.listen(currentPort);
+    }
+
+    tryPort();
+  });
+}
+
+/**
+ * Handle MCP requests over stdio transport
+ * Reads JSON-RPC requests from stdin and writes responses to stdout
+ */
+async function handleStdioTransport() {
+  const rl = readline.createInterface({
+    input: process.stdin,
+    output: process.stdout,
+    terminal: false
+  });
+
+  console.error('========================================');
+  console.error('GitBook MCP Proxy - Stdio Mode');
+  console.error('========================================');
+  console.error('');
+  console.error('[Transport] Using stdio transport');
+  console.error(`[Transport] Reading JSON-RPC from stdin, writing to stdout`);
+  console.error(`[Transport] Logs will be written to stderr`);
+  console.error(`[Transport] SSE parsing: enabled`);
+  console.error(`[Transport] Target: ${GITBOOK_MCP_URL}`);
+  console.error('');
+
+  // Try to load saved token
+  console.error('Checking for saved credentials...');
+  const tokenLoaded = loadToken();
+
+  if (!tokenLoaded) {
+    // Start a temporary HTTP server for OAuth callback
+    const callbackPort = await findAvailablePort(PREFERRED_PORT);
+    LOCAL_PORT = callbackPort;
+
+    const callbackServer = http.createServer(async (req, res) => {
+      if (req.url.startsWith('/callback')) {
+        handleCallback(req, res);
+        // Don't close server yet - user might need to re-auth later
+        return;
+      }
+
+      res.writeHead(404, { 'Content-Type': 'text/plain' });
+      res.end('Not found');
+    });
+
+    await new Promise((resolve) => {
+      callbackServer.listen(callbackPort, () => {
+        const authUrl = `${BACKEND_AUTH_URL}/api/gitbook/mcp-authorize?session=${sessionId}&callback=http://localhost:${callbackPort}/callback`;
+
+        console.error('');
+        console.error('🔐 AUTHORIZATION REQUIRED:');
+        console.error('');
+        console.error(`   ${authUrl}`);
+        console.error('');
+        console.error('Instructions:');
+        console.error('  1. Opening browser automatically...');
+        console.error('  2. If browser doesn\'t open, copy the URL above');
+        console.error('  3. Make sure you\'re logged into your backend');
+        console.error('  4. You\'ll see "Authorization Successful" when complete');
+        console.error('');
+
+        openBrowser(authUrl);
+
+        // Wait for authentication
+        authPromise.then(() => {
+          console.error('✅ Authentication successful!');
+          console.error('');
+          resolve();
+        });
+      });
+    });
+  }
+
+  // Process JSON-RPC requests from stdin
+  rl.on('line', async (line) => {
+    let request;
+    let requestId = null;
+
+    try {
+      request = JSON.parse(line);
+      requestId = request.id !== undefined ? request.id : null;
+
+      console.error(`[STDIO] → Received JSON-RPC: ${request.method || 'unknown'} (id: ${requestId})`);
+
+      // Notifications (requests without id) should not get responses
+      const isNotification = requestId === null && request.method !== undefined;
+
+      // Check if token is expired (only send error if not a notification)
+      if (Date.now() >= tokenExpires.getTime()) {
+        console.error('[Auth] ✗ Token expired');
+        if (!isNotification) {
+          const errorResponse = {
+            jsonrpc: '2.0',
+            id: requestId,
+            error: {
+              code: -32001,
+              message: 'Token expired. Please re-authorize.',
+              data: {
+                auth_url: `${BACKEND_AUTH_URL}/api/gitbook/mcp-authorize?session=${sessionId}&callback=http://localhost:${LOCAL_PORT}/callback`
+              }
+            }
+          };
+          // Write JSON-RPC error to stdout (not log.info which goes to stderr)
+          console.log(JSON.stringify(errorResponse));
+        }
+        return;
+      }
+
+      // Forward the JSON-RPC request to GitBook MCP HTTP endpoint
+      // GitBook expects the MCP JSON-RPC message in the HTTP body
+      const gitbookUrl = new URL(GITBOOK_MCP_URL);
+
+      // Serialize the JSON-RPC request
+      const body = JSON.stringify(request);
+
+      const options = {
+        hostname: gitbookUrl.hostname,
+        port: 443,
+        path: gitbookUrl.pathname + '?jwt_token=' + jwtToken,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Accept': 'application/json, text/event-stream',
+          'Host': gitbookUrl.hostname,
+          'Content-Length': Buffer.byteLength(body),
+          'User-Agent': 'GitBook-MCP-Proxy/1.0',
+        }
+      };
+
+      // Build cookies for GitBook
+      const cookies = [`gitbook-visitor-token=${jwtToken}`];
+      if (ldCookie) {
+        cookies.push(`gitbook-visitor-public-launchdarkly=${encodeURIComponent(ldCookie)}`);
+      }
+      if (cookies.length > 0) {
+        options.headers['Cookie'] = cookies.join('; ');
+      }
+
+      const httpRequestId = Math.random().toString(36).substring(7);
+      console.error(`[${httpRequestId}] → Forwarding to GitBook: ${request.method}`);
+
+      const proxyRes = await makeRequest(options, body, httpRequestId);
+
+      // Check if GitBook returned an error status
+      if (proxyRes.statusCode !== 200) {
+        console.error(`[${httpRequestId}] ✗ GitBook returned status ${proxyRes.statusCode}`);
+        let errorData = '';
+        proxyRes.on('data', chunk => errorData += chunk.toString());
+        proxyRes.on('end', () => {
+          console.error(`[${httpRequestId}] Error body: ${errorData.substring(0, 200)}`);
+          const errorResponse = {
+            jsonrpc: '2.0',
+            id: requestId !== null ? requestId : undefined,
+            error: {
+              code: -32000,
+              message: `GitBook HTTP error: ${proxyRes.statusCode}`,
+              data: errorData.substring(0, 1000)
+            }
+          };
+          // Only send response if this wasn't a notification
+          if (requestId !== null) {
+            console.log(JSON.stringify(errorResponse));
+          }
+        });
+        return;
+      }
+
+      // Collect response from GitBook
+      let responseData = '';
+      proxyRes.on('data', chunk => {
+        responseData += chunk.toString();
+      });
+
+      proxyRes.on('end', () => {
+        try {
+          console.error(`[${httpRequestId}] ← GitBook response received (${responseData.length} bytes)`);
+
+          // Check if response is SSE format (starts with "event:" or "data:")
+          if (responseData.startsWith('event:') || responseData.startsWith('data:')) {
+            console.error(`[${httpRequestId}] Detected SSE format, parsing...`);
+
+            // Parse SSE format: extract JSON from "data:" lines
+            const lines = responseData.split('\n');
+            let jsonData = '';
+
+            for (const line of lines) {
+              if (line.startsWith('data:')) {
+                // Extract JSON after "data: "
+                jsonData += line.substring(5).trim();
+              }
+            }
+
+            if (jsonData) {
+              console.error(`[${httpRequestId}] Extracted JSON from SSE (${jsonData.length} bytes)`);
+              const gitbookResponse = JSON.parse(jsonData);
+
+              // Forward the JSON-RPC response to stdout (only if not a notification)
+              if (requestId !== null) {
+                console.log(JSON.stringify(gitbookResponse));
+              }
+            } else {
+              throw new Error('No data lines found in SSE response');
+            }
+          } else {
+            // Not SSE format, try parsing as plain JSON
+            const gitbookResponse = JSON.parse(responseData);
+
+            // Forward the JSON-RPC response to stdout (only if not a notification)
+            if (requestId !== null) {
+              console.log(JSON.stringify(gitbookResponse));
+            }
+          }
+        } catch (parseError) {
+          console.error(`[${httpRequestId}] ✗ Failed to parse GitBook response:`, parseError.message);
+          console.error(`[${httpRequestId}] Response data: ${responseData.substring(0, 200)}`);
+          // Only send error if this wasn't a notification
+          if (requestId !== null) {
+            const errorResponse = {
+              jsonrpc: '2.0',
+              id: requestId,
+              error: {
+                code: -32700,
+                message: 'Invalid JSON response from GitBook',
+                data: responseData.substring(0, 500)
+              }
+            };
+            console.log(JSON.stringify(errorResponse));
+          }
+        }
+      });
+
+    } catch (error) {
+      console.error(`[STDIO] ✗ Error processing request:`, error.message);
+      const errorResponse = {
+        jsonrpc: '2.0',
+        id: request?.id || null,
+        error: {
+          code: -32603,
+          message: error.message
+        }
+      };
+      // Write JSON-RPC error to stdout (not log.info which goes to stderr)
+      console.log(JSON.stringify(errorResponse));
+    }
+  });
+
+  rl.on('close', () => {
+    console.error('[STDIO] Input stream closed, exiting...');
+    process.exit(0);
   });
 }
 
@@ -509,11 +820,11 @@ const server = http.createServer(async (req, res) => {
   }
 
   const requestId = Math.random().toString(36).substring(7);
-  console.log(`[${new Date().toISOString()}] [${requestId}] ${req.method} ${req.url}`);
+  log.info(`[${new Date().toISOString()}] [${requestId}] ${req.method} ${req.url}`);
 
   // Wait for authentication if not yet done
   if (!jwtToken) {
-    console.log('[Auth] Waiting for authorization...');
+    log.info('[Auth] Waiting for authorization...');
     try {
       await Promise.race([
         authPromise,
@@ -560,10 +871,10 @@ const server = http.createServer(async (req, res) => {
     const minutesUntilExpiry = Math.floor((expiresIn % (1000 * 60 * 60)) / (1000 * 60));
 
     // Log authentication context
-    console.log(`  [${requestId}] Auth context:`);
-    console.log(`    • Token expires in: ${hoursUntilExpiry}h ${minutesUntilExpiry}m (${tokenExpires.toISOString()})`);
-    console.log(`    • Session ID: ${sessionId}`);
-    console.log(`    • LaunchDarkly flags: ${ldCookie ? 'present' : 'missing'}`);
+    log.info(`  [${requestId}] Auth context:`);
+    log.info(`    • Token expires in: ${hoursUntilExpiry}h ${minutesUntilExpiry}m (${tokenExpires.toISOString()})`);
+    log.info(`    • Session ID: ${sessionId}`);
+    log.info(`    • LaunchDarkly flags: ${ldCookie ? 'present' : 'missing'}`);
 
     // Forward request to GitBook MCP with JWT token
     const options = {
@@ -599,24 +910,24 @@ const server = http.createServer(async (req, res) => {
 
     // Add JWT token as cookie
     cookies.push(`gitbook-visitor-token=${jwtToken}`);
-    console.log(`  [${requestId}] Forwarding JWT token as cookie: gitbook-visitor-token`);
+    log.info(`  [${requestId}] Forwarding JWT token as cookie: gitbook-visitor-token`);
 
     // Add LaunchDarkly flags cookie if available
     if (ldCookie) {
       cookies.push(`gitbook-visitor-public-launchdarkly=${encodeURIComponent(ldCookie)}`);
-      console.log(`  [${requestId}] Forwarding LaunchDarkly flags cookie (${ldCookie.length} bytes)`);
+      log.info(`  [${requestId}] Forwarding LaunchDarkly flags cookie (${ldCookie.length} bytes)`);
     }
 
     if (cookies.length > 0) {
       options.headers['Cookie'] = cookies.join('; ');
-      console.log(`  [${requestId}] Total cookies: ${cookies.length}`);
+      log.info(`  [${requestId}] Total cookies: ${cookies.length}`);
     }
 
     // Security context
-    console.log(`  [${requestId}] Security:`);
-    console.log(`    • HTTPS: true (port 443)`);
-    console.log(`    • Target: ${gitbookUrl.hostname}`);
-    console.log(`    • Callback origin: localhost (OAuth flow)`);
+    log.info(`  [${requestId}] Security:`);
+    log.info(`    • HTTPS: true (port 443)`);
+    log.info(`    • Target: ${gitbookUrl.hostname}`);
+    log.info(`    • Callback origin: localhost (OAuth flow)`);
 
     // Remove headers that shouldn't be forwarded
     delete options.headers.host;
@@ -645,84 +956,116 @@ const server = http.createServer(async (req, res) => {
 /**
  * Start server
  */
-server.listen(LOCAL_PORT, () => {
-  console.log('========================================');
-  console.log('GitBook MCP Proxy');
-  console.log('========================================');
-  console.log('');
-  console.log('✓ Proxy server running');
-  console.log(`  • Local endpoint: http://localhost:${LOCAL_PORT}`);
-  console.log(`  • Target: ${GITBOOK_MCP_URL}`);
-  console.log(`  • Session ID: ${sessionId}`);
-  console.log(`  • Config directory: ${CONFIG_DIR}`);
-  console.log('');
-  console.log('Credential Storage (MCP Spec):');
-  console.log(`  • Location: ${TOKEN_FILE}`);
-  console.log('  • Encryption: AES-256-GCM');
-  console.log('  • File permissions: 0600 (owner only)');
-  console.log('  • Platform-specific Application Support directory');
-  console.log('');
-  console.log('Authentication:');
-  console.log('  • Method: OAuth-style browser authorization');
-  console.log('  • Token validity: 1 week (auto-refresh notification)');
-  console.log('  • Token persistence: Encrypted at rest (MCP spec compliant)');
-  console.log('  • Admin-only: Yes (requires Dealr admin access)');
-  console.log('');
-  console.log('Security:');
-  console.log('  • HTTPS to GitBook: Yes (port 443)');
-  console.log('  • Callback validation: localhost only');
-  console.log('  • Cookies forwarded:');
-  console.log('    - gitbook-visitor-token (JWT authentication)');
-  console.log('    - gitbook-visitor-public-launchdarkly (feature flags)');
-  console.log('');
-
-  // Try to load saved token
-  console.log('Checking for saved credentials...');
-  const tokenLoaded = loadToken();
-
-  if (!tokenLoaded) {
-    // No valid token - need authorization
-    const authUrl = `${BACKEND_AUTH_URL}/api/gitbook/mcp-authorize?session=${sessionId}&callback=http://localhost:${LOCAL_PORT}/callback`;
-
-    console.log('');
-    console.log('🔐 AUTHORIZATION REQUIRED:');
-    console.log('');
-    console.log(`   ${authUrl}`);
-    console.log('');
-    console.log('Instructions:');
-    console.log('  1. Opening browser automatically...');
-    console.log('  2. If browser doesn\'t open, copy the URL above');
-    console.log('  3. Make sure you\'re logged into your backend');
-    console.log('  4. You\'ll see "Authorization Successful" when complete');
-    console.log('  5. Return here to see token details');
-    console.log('');
-
-    // Auto-open browser
-    setTimeout(() => {
-      openBrowser(authUrl);
-    }, 1000);
-  } else {
-    console.log('');
-    console.log('✅ Already authenticated! Ready to use.');
-    console.log('');
+async function startServer() {
+  // Use stdio transport if --stdio flag is present
+  if (USE_STDIO) {
+    await handleStdioTransport();
+    return;
   }
 
-  console.log('Cursor MCP Configuration:');
-  console.log('(⌘ + Shift + P → "MCP: Configure")');
-  console.log('');
-  console.log(JSON.stringify({
-    "mcpServers": {
-      "dealr-gitbook": {
-        "url": `http://localhost:${LOCAL_PORT}`
-      }
+  // HTTP transport mode - find available port
+  try {
+    LOCAL_PORT = await findAvailablePort(PREFERRED_PORT);
+    if (LOCAL_PORT !== PREFERRED_PORT) {
+      log.info(`[Server] Note: Using port ${LOCAL_PORT} (${PREFERRED_PORT} was in use)`);
     }
-  }, null, 2));
-  console.log('');
+  } catch (error) {
+    console.error(`[Server] ✗ ${error.message}`);
+    process.exit(1);
+  }
+
+  server.listen(LOCAL_PORT, () => {
+    log.info('========================================');
+    log.info('GitBook MCP Proxy');
+    log.info('========================================');
+    log.info('');
+    log.info('Transport: HTTP');
+    log.info('✓ Proxy server running');
+    log.info(`  • Local endpoint: http://localhost:${LOCAL_PORT}`);
+    if (LOCAL_PORT !== PREFERRED_PORT) {
+      log.info(`  • Note: Port ${PREFERRED_PORT} was in use, using ${LOCAL_PORT} instead`);
+    }
+    log.info(`  • Target: ${GITBOOK_MCP_URL}`);
+    log.info(`  • Session ID: ${sessionId}`);
+    log.info(`  • Config directory: ${CONFIG_DIR}`);
+    log.info('');
+    log.info('Credential Storage (MCP Spec):');
+    log.info(`  • Location: ${TOKEN_FILE}`);
+    log.info('  • Encryption: AES-256-GCM');
+    log.info('  • File permissions: 0600 (owner only)');
+    log.info('  • Platform-specific Application Support directory');
+    log.info('');
+    log.info('Authentication:');
+    log.info('  • Method: OAuth-style browser authorization');
+    log.info('  • Token validity: 1 week (auto-refresh notification)');
+    log.info('  • Token persistence: Encrypted at rest (MCP spec compliant)');
+    log.info('  • Admin-only: Yes (requires Dealr admin access)');
+    log.info('');
+    log.info('Security:');
+    log.info('  • HTTPS to GitBook: Yes (port 443)');
+    log.info('  • Callback validation: localhost only');
+    log.info('  • Cookies forwarded:');
+    log.info('    - gitbook-visitor-token (JWT authentication)');
+    log.info('    - gitbook-visitor-public-launchdarkly (feature flags)');
+    log.info('');
+
+    // Try to load saved token
+    log.info('Checking for saved credentials...');
+    const tokenLoaded = loadToken();
+
+    if (!tokenLoaded) {
+      // No valid token - need authorization
+      const authUrl = `${BACKEND_AUTH_URL}/api/gitbook/mcp-authorize?session=${sessionId}&callback=http://localhost:${LOCAL_PORT}/callback`;
+
+      log.info('');
+      log.info('🔐 AUTHORIZATION REQUIRED:');
+      log.info('');
+      log.info(`   ${authUrl}`);
+      log.info('');
+      log.info('Instructions:');
+      log.info('  1. Opening browser automatically...');
+      log.info('  2. If browser doesn\'t open, copy the URL above');
+      log.info('  3. Make sure you\'re logged into your backend');
+      log.info('  4. You\'ll see "Authorization Successful" when complete');
+      log.info('  5. Return here to see token details');
+      log.info('');
+
+      // Auto-open browser
+      setTimeout(() => {
+        openBrowser(authUrl);
+      }, 1000);
+    } else {
+      log.info('');
+      log.info('✅ Already authenticated! Ready to use.');
+      log.info('');
+    }
+
+    log.info('Cursor MCP Configuration:');
+    log.info('(⌘ + Shift + P → "MCP: Configure")');
+    log.info('');
+    log.info(JSON.stringify({
+      "mcpServers": {
+        "dealr-gitbook": {
+          "url": `http://localhost:${LOCAL_PORT}`
+        }
+      }
+    }, null, 2));
+    log.info('');
+    log.info('Stdio Mode:');
+    log.info('  To use stdio transport instead, run with: node index.js --stdio');
+    log.info('');
+  });
+}
+
+// Start the server
+startServer().catch((error) => {
+  console.error('[Server] ✗ Failed to start:', error.message);
+  process.exit(1);
 });
 
 // Handle shutdown gracefully
 process.on('SIGINT', () => {
-  console.log('');
-  console.log('Shutting down...');
+  log.info('');
+  log.info('Shutting down...');
   process.exit(0);
 });

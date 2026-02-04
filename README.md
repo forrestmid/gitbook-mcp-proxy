@@ -9,6 +9,8 @@ A local proxy server that enables AI assistants (Cursor, Claude Desktop, etc.) t
 
 ## Features
 
+✨ **Dual Transport Support** - HTTP server mode or stdio transport for MCP
+✨ **Auto Port Selection** - Automatically finds available port if default is in use
 ✨ **MCP-Compliant Credential Storage** - Encrypted at rest using AES-256-GCM
 ✨ **Platform-Specific Application Support** - Follows MCP ecosystem standards
 ✨ **OAuth-Style Authentication** - Secure browser-based authorization flow
@@ -109,6 +111,108 @@ public function gitbookMcpAuthorize() {
     redirect($callback . "?token=$jwt&expires=$expires&ld_cookie=" . urlencode($ldFlags));
 }
 ```
+
+## Transport Modes
+
+The proxy supports two transport modes. GitBook's MCP server uses HTTP with Server-Sent Events (SSE) transport, which both modes now support.
+
+### HTTP Transport (Default)
+
+HTTP transport runs a local HTTP server that MCP clients can connect to.
+
+```bash
+npm start
+# or
+node index.js
+```
+
+The proxy will automatically find an available port starting from 3333. If port 3333 is in use, it will try 3334, 3335, etc.
+
+Configuration for HTTP mode:
+```json
+{
+  "mcpServers": {
+    "your-gitbook": {
+      "url": "http://localhost:3333"
+    }
+  }
+}
+```
+
+### Stdio Transport
+
+Stdio transport uses stdin/stdout for JSON-RPC communication. This is the native MCP protocol.
+
+```bash
+node index.js --stdio
+```
+
+#### Stdio Configuration Options
+
+There are two ways to configure environment variables for stdio mode:
+
+**Option 1: Using env field in config (Recommended)**
+
+Pass environment variables directly in the MCP configuration:
+
+```json
+{
+  "mcpServers": {
+    "your-gitbook": {
+      "command": "node",
+      "args": ["/path/to/gitbook-mcp-proxy/index.js", "--stdio"],
+      "env": {
+        "BACKEND_AUTH_URL": "https://your-backend.com",
+        "GITBOOK_MCP_URL": "https://your-docs.gitbook.io/~gitbook/mcp",
+        "MCP_PROXY_PORT": "3333"
+      }
+    }
+  }
+}
+```
+
+**Option 2: Using a shell wrapper script**
+
+A wrapper script `start-proxy.sh` is included:
+
+```bash
+#!/bin/bash
+export BACKEND_AUTH_URL="${BACKEND_AUTH_URL:-https://your-backend.com}"
+export GITBOOK_MCP_URL="${GITBOOK_MCP_URL:-https://your-docs.gitbook.io/~gitbook/mcp}"
+export MCP_PROXY_PORT="${MCP_PROXY_PORT:-3333}"
+exec node "$SCRIPT_DIR/index.js" --stdio
+```
+
+Edit the script with your values, then configure:
+```json
+{
+  "mcpServers": {
+    "your-gitbook": {
+      "command": "/path/to/gitbook-mcp-proxy/start-proxy.sh"
+    }
+  }
+}
+```
+
+#### Stdio Mode Behavior
+
+In stdio mode, the proxy acts as a JSON-RPC to HTTP/SSE bridge:
+
+1. **Receives JSON-RPC** from stdin (MCP protocol)
+2. **Forwards to GitBook** via HTTP POST with JWT authentication
+3. **Parses SSE response** from GitBook (extracts JSON from `data:` lines)
+4. **Returns JSON-RPC** to stdout
+
+Technical details:
+- JSON-RPC messages are read from stdin (one per line)
+- JSON-RPC responses are written to stdout (one per line)
+- Automatically parses Server-Sent Events (SSE) format from GitBook
+- All logs and diagnostics go to stderr (keeps stdout clean)
+- A temporary HTTP server starts only for OAuth callbacks
+- No port conflicts since there's no permanent HTTP server
+- Same authentication and credential storage as HTTP mode
+
+**Note:** Stdio mode works for most MCP operations but may have limitations with streaming operations since it converts persistent SSE connections into discrete request/response cycles.
 
 ## Usage
 
@@ -254,13 +358,16 @@ Tokens expire based on your backend's configuration (typically 1 week). When exp
 
 ### Port Already in Use
 
-```bash
-# Find process using port 3333
-lsof -ti:3333 | xargs kill
+The proxy automatically finds an available port starting from 3333. If port 3333 is in use, it will try 3334, 3335, etc.
 
-# Or use a different port
+You can also:
+```bash
+# Set a specific preferred port
 export MCP_PROXY_PORT=3334
 npm start
+
+# Or use stdio mode (no permanent HTTP server)
+node index.js --stdio
 ```
 
 ### Corrupted Credentials
