@@ -1,0 +1,42 @@
+{
+  "name": "gitbook-mcp-proxy",
+  "version": "1.0.0",
+  "description": "OAuth-style authentication proxy for GitBook MCP with custom JWT authentication and secure credential storage",
+  "main": "index.js",
+  "bin": {
+    "gitbook-mcp-proxy": "./index.js"
+  },
+  "scripts": {
+    "start": "node index.js",
+    "health": "curl -s http://localhost:3333/health | node -e \"console.log(JSON.stringify(JSON.parse(require('fs').readFileSync(0, 'utf-8')), null, 2))\"",
+    "test": "node index.js"
+  },
+  "keywords": [
+    "gitbook",
+    "mcp",
+    "model-context-protocol",
+    "cursor",
+    "claude",
+    "ai",
+    "proxy",
+    "authentication",
+    "jwt",
+    "oauth",
+    "documentation"
+  ],
+  "author": "Forrest Middleton",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/forrestmid/gitbook-mcp-proxy.git"
+  },
+  "bugs": {
+    "url": "https://github.com/forrestmid/gitbook-mcp-proxy/issues"
+  },
+  "homepage": "https://github.com/forrestmid/gitbook-mcp-proxy#readme",
+  "engines": {
+    "node": ">=16.0.0"
+  },
+  "dependencies": {},
+  "devDependencies": {}
+}
