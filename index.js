@@ -37,6 +37,7 @@ const USE_STDIO = args.includes('--stdio');
 const BACKEND_AUTH_URL = process.env.BACKEND_AUTH_URL || 'https://your-backend.com';
 const GITBOOK_MCP_URL = process.env.GITBOOK_MCP_URL || 'https://your-docs.gitbook.io/~gitbook/mcp';
 const PREFERRED_PORT = parseInt(process.env.MCP_PROXY_PORT || '3333');
+const ENABLE_LOCAL_AUTH = process.env.MCP_ENABLE_LOCAL_AUTH === 'true';
 const MAX_REDIRECTS = 5; // Maximum number of redirects to follow
 
 let LOCAL_PORT = PREFERRED_PORT; // Will be updated if port is in use
@@ -50,7 +51,7 @@ const log = {
     if (USE_STDIO) {
       console.error(...args);
     } else {
-      log.info(...args);
+      console.log(...args);
     }
   },
   error: (...args) => {
@@ -66,6 +67,9 @@ if (!process.env.BACKEND_AUTH_URL) {
 if (!process.env.GITBOOK_MCP_URL) {
   console.error('⚠️  Warning: GITBOOK_MCP_URL not set, using default:', GITBOOK_MCP_URL);
   console.error('   Set this to your GitBook MCP endpoint');
+}
+if (!ENABLE_LOCAL_AUTH) {
+  console.error('ℹ️  Local auth storage is disabled. Set MCP_ENABLE_LOCAL_AUTH=true to persist credentials across restarts.');
 }
 
 /**
@@ -100,9 +104,10 @@ function getConfigDirectory() {
 }
 
 // Token storage location (platform-specific Application Support)
-const CONFIG_DIR = getConfigDirectory();
-const TOKEN_FILE = path.join(CONFIG_DIR, 'credentials.json');
-const ENCRYPTION_KEY_FILE = path.join(CONFIG_DIR, '.key');
+// Only initialize when local auth storage is enabled
+const CONFIG_DIR = ENABLE_LOCAL_AUTH ? getConfigDirectory() : null;
+const TOKEN_FILE = CONFIG_DIR ? path.join(CONFIG_DIR, 'credentials.json') : null;
+const ENCRYPTION_KEY_FILE = CONFIG_DIR ? path.join(CONFIG_DIR, '.key') : null;
 
 /**
  * Get or create encryption key for credential storage
@@ -125,7 +130,7 @@ function getEncryptionKey() {
   }
 }
 
-const ENCRYPTION_KEY = getEncryptionKey();
+const ENCRYPTION_KEY = ENABLE_LOCAL_AUTH ? getEncryptionKey() : null;
 
 /**
  * Encrypt token data for secure storage
@@ -173,11 +178,18 @@ const sessionId = crypto.randomBytes(16).toString('hex');
 let authResolve = null;
 let authPromise = new Promise(resolve => { authResolve = resolve; });
 
+// SSE session management for Intercom MCP integration
+const sseSessions = new Map(); // sessionId -> { res, bearerToken, pingInterval }
+
 /**
  * Save token to disk for persistence across restarts
  * Following MCP spec: credentials encrypted at rest
  */
 function saveToken(token, expires, ldCookieValue) {
+  if (!ENABLE_LOCAL_AUTH) {
+    log.info('[Storage] Local auth storage disabled (set MCP_ENABLE_LOCAL_AUTH=true to enable)');
+    return;
+  }
   try {
     const tokenData = {
       token,
@@ -221,6 +233,10 @@ function saveToken(token, expires, ldCookieValue) {
  * Following MCP spec: decrypts credentials from encrypted storage
  */
 function loadToken() {
+  if (!ENABLE_LOCAL_AUTH) {
+    log.info('[Storage] Local auth storage disabled (set MCP_ENABLE_LOCAL_AUTH=true to enable)');
+    return false;
+  }
   try {
     if (!fs.existsSync(TOKEN_FILE)) {
       log.info('[Storage] No saved credentials found');
@@ -808,6 +824,138 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // CORS preflight
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+      'Access-Control-Max-Age': '86400'
+    });
+    res.end();
+    return;
+  }
+
+  // SSE endpoint for Intercom MCP integration
+  if (req.url === '/sse' && req.method === 'GET') {
+    const authHeader = req.headers['authorization'] || '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Missing Bearer token' }));
+      return;
+    }
+
+    const sseSessionId = crypto.randomBytes(16).toString('hex');
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      'Connection': 'keep-alive',
+      'Access-Control-Allow-Origin': '*'
+    });
+
+    const pingInterval = setInterval(() => {
+      res.write(': ping\n\n');
+    }, 30000);
+
+    sseSessions.set(sseSessionId, { res, bearerToken: bearerMatch[1], pingInterval });
+
+    res.write(`event: endpoint\ndata: messages?sessionId=${sseSessionId}\n\n`);
+
+    req.on('close', () => {
+      clearInterval(pingInterval);
+      sseSessions.delete(sseSessionId);
+      log.info(`[SSE] Session ${sseSessionId} closed`);
+    });
+
+    log.info(`[SSE] New session ${sseSessionId}`);
+    return;
+  }
+
+  // Messages endpoint for SSE-based MCP
+  const parsedUrl = new URL(req.url, `http://localhost:${LOCAL_PORT}`);
+  if (parsedUrl.pathname === '/messages' && req.method === 'POST') {
+    const sseSessionId = parsedUrl.searchParams.get('sessionId');
+    const session = sseSessions.get(sseSessionId);
+    if (!session) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Session not found' }));
+      return;
+    }
+
+    let body = '';
+    req.on('data', chunk => { body += chunk.toString(); });
+    req.on('end', async () => {
+      const requestId = Math.random().toString(36).substring(7);
+      try {
+        const jsonRpcRequest = JSON.parse(body);
+        log.info(`[SSE] [${requestId}] → ${jsonRpcRequest.method || 'unknown'}`);
+
+        const gitbookUrl = new URL(GITBOOK_MCP_URL);
+        const options = {
+          hostname: gitbookUrl.hostname,
+          port: 443,
+          path: gitbookUrl.pathname + '?jwt_token=' + session.bearerToken,
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Accept': 'application/json, text/event-stream',
+            'Host': gitbookUrl.hostname,
+            'Content-Length': Buffer.byteLength(body),
+            'User-Agent': 'GitBook-MCP-Proxy/1.0',
+            'Cookie': `gitbook-visitor-token=${session.bearerToken}`
+          }
+        };
+
+        const proxyRes = await makeRequest(options, body, requestId);
+
+        let responseData = '';
+        proxyRes.on('data', chunk => { responseData += chunk.toString(); });
+        proxyRes.on('end', () => {
+          try {
+            // Parse SSE format if needed
+            let jsonResponse;
+            if (responseData.startsWith('event:') || responseData.startsWith('data:')) {
+              let jsonData = '';
+              for (const line of responseData.split('\n')) {
+                if (line.startsWith('data:')) jsonData += line.substring(5).trim();
+              }
+              jsonResponse = JSON.parse(jsonData);
+            } else {
+              jsonResponse = JSON.parse(responseData);
+            }
+
+            session.res.write(`event: message\ndata: ${JSON.stringify(jsonResponse)}\n\n`);
+            log.info(`[SSE] [${requestId}] ← Response sent via SSE`);
+          } catch (parseError) {
+            log.error(`[SSE] [${requestId}] ✗ Parse error: ${parseError.message}`);
+            const errorResponse = {
+              jsonrpc: '2.0',
+              id: JSON.parse(body).id || null,
+              error: { code: -32700, message: 'Invalid response from GitBook' }
+            };
+            session.res.write(`event: message\ndata: ${JSON.stringify(errorResponse)}\n\n`);
+          }
+        });
+      } catch (error) {
+        log.error(`[SSE] [${requestId}] ✗ Error: ${error.message}`);
+        const errorResponse = {
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32603, message: error.message }
+        };
+        session.res.write(`event: message\ndata: ${JSON.stringify(errorResponse)}\n\n`);
+      }
+
+      res.writeHead(202, {
+        'Content-Type': 'application/json',
+        'Access-Control-Allow-Origin': '*'
+      });
+      res.end(JSON.stringify({ status: 'accepted' }));
+    });
+    return;
+  }
+
   // Health check
   if (req.url === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -819,36 +967,110 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // Streamable HTTP transport — accepts POST with Bearer token, returns JSON-RPC
+  if (req.method === 'POST') {
+    const authHeader = req.headers['authorization'] || '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    const token = bearerMatch ? bearerMatch[1] : jwtToken;
+
+    if (!token) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Missing Bearer token' }));
+      return;
+    }
+
+    let body = '';
+    req.on('data', chunk => { body += chunk.toString(); });
+    req.on('end', async () => {
+      const requestId = Math.random().toString(36).substring(7);
+      try {
+        const jsonRpcRequest = JSON.parse(body);
+        const isNotification = jsonRpcRequest.id === undefined;
+        log.info(`[HTTP] [${requestId}] → ${jsonRpcRequest.method || 'unknown'}${isNotification ? ' (notification)' : ''}`);
+
+        // Notifications have no id and expect no response — fire and forget
+        if (isNotification) {
+          res.writeHead(202, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+          res.end();
+          return;
+        }
+
+        const gitbookUrl = new URL(GITBOOK_MCP_URL);
+        const options = {
+          hostname: gitbookUrl.hostname,
+          port: 443,
+          path: gitbookUrl.pathname + '?jwt_token=' + token,
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Accept': 'application/json, text/event-stream',
+            'Host': gitbookUrl.hostname,
+            'Content-Length': Buffer.byteLength(body),
+            'User-Agent': 'GitBook-MCP-Proxy/1.0',
+            'Cookie': `gitbook-visitor-token=${token}`
+          }
+        };
+
+        const proxyRes = await makeRequest(options, body, requestId);
+
+        let responseData = '';
+        proxyRes.on('data', chunk => { responseData += chunk.toString(); });
+        proxyRes.on('end', () => {
+          try {
+            let jsonResponse;
+            if (responseData.startsWith('event:') || responseData.startsWith('data:')) {
+              let jsonData = '';
+              for (const line of responseData.split('\n')) {
+                if (line.startsWith('data:')) jsonData += line.substring(5).trim();
+              }
+              jsonResponse = JSON.parse(jsonData);
+            } else {
+              jsonResponse = JSON.parse(responseData);
+            }
+
+            log.info(`[HTTP] [${requestId}] ← Response sent`);
+            res.writeHead(200, {
+              'Content-Type': 'application/json',
+              'Access-Control-Allow-Origin': '*'
+            });
+            res.end(JSON.stringify(jsonResponse));
+          } catch (parseError) {
+            log.error(`[HTTP] [${requestId}] ✗ Parse error: ${parseError.message}`);
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+              jsonrpc: '2.0',
+              id: jsonRpcRequest.id || null,
+              error: { code: -32700, message: 'Invalid response from GitBook' }
+            }));
+          }
+        });
+      } catch (error) {
+        log.error(`[HTTP] [${requestId}] ✗ Error: ${error.message}`);
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32603, message: error.message }
+        }));
+      }
+    });
+    return;
+  }
+
   const requestId = Math.random().toString(36).substring(7);
   log.info(`[${new Date().toISOString()}] [${requestId}] ${req.method} ${req.url}`);
 
-  // Wait for authentication if not yet done
-  if (!jwtToken) {
-    log.info('[Auth] Waiting for authorization...');
-    try {
-      await Promise.race([
-        authPromise,
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Authorization timeout')), 30000))
-      ]);
-    } catch (error) {
-      console.error('[Auth] ✗ Authorization timeout');
-      res.writeHead(401, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({
-        error: 'Not authenticated',
-        message: 'Please authorize via browser first',
-        auth_url: `${BACKEND_AUTH_URL}/api/gitbook/mcp-authorize?session=${sessionId}&callback=http://localhost:${LOCAL_PORT}/callback`
-      }));
-      return;
-    }
-  }
+  // Use Bearer token from request header if present, otherwise fall back to global token
+  const reqAuthHeader = req.headers['authorization'] || '';
+  const reqBearerMatch = reqAuthHeader.match(/^Bearer\s+(.+)$/i);
+  const requestToken = reqBearerMatch ? reqBearerMatch[1] : jwtToken;
 
-  // Check if token is expired
-  if (Date.now() >= tokenExpires.getTime()) {
-    console.error('[Auth] ✗ Token expired');
+  if (!requestToken) {
+    // No Bearer token in request and no global token from browser auth
     res.writeHead(401, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
-      error: 'Token expired',
-      message: 'Please re-authorize via browser',
+      error: 'Not authenticated',
+      message: 'Provide a Bearer token or authorize via browser',
       auth_url: `${BACKEND_AUTH_URL}/api/gitbook/mcp-authorize?session=${sessionId}&callback=http://localhost:${LOCAL_PORT}/callback`
     }));
     return;
@@ -864,23 +1086,16 @@ const server = http.createServer(async (req, res) => {
     // Parse GitBook MCP URL
     const gitbookUrl = new URL(GITBOOK_MCP_URL);
 
-    // Calculate time until expiration
-    const now = Date.now();
-    const expiresIn = tokenExpires.getTime() - now;
-    const hoursUntilExpiry = Math.floor(expiresIn / (1000 * 60 * 60));
-    const minutesUntilExpiry = Math.floor((expiresIn % (1000 * 60 * 60)) / (1000 * 60));
-
     // Log authentication context
     log.info(`  [${requestId}] Auth context:`);
-    log.info(`    • Token expires in: ${hoursUntilExpiry}h ${minutesUntilExpiry}m (${tokenExpires.toISOString()})`);
+    log.info(`    • Token source: ${reqBearerMatch ? 'Bearer header' : 'browser auth'}`);
     log.info(`    • Session ID: ${sessionId}`);
-    log.info(`    • LaunchDarkly flags: ${ldCookie ? 'present' : 'missing'}`);
 
     // Forward request to GitBook MCP with JWT token
     const options = {
       hostname: gitbookUrl.hostname,
       port: 443,
-      path: gitbookUrl.pathname + (req.url !== '/' ? req.url : '') + '?jwt_token=' + jwtToken,
+      path: gitbookUrl.pathname + (req.url !== '/' ? req.url : '') + '?jwt_token=' + requestToken,
       method: req.method,
       headers: {
         ...req.headers,
@@ -909,7 +1124,7 @@ const server = http.createServer(async (req, res) => {
     const cookies = [];
 
     // Add JWT token as cookie
-    cookies.push(`gitbook-visitor-token=${jwtToken}`);
+    cookies.push(`gitbook-visitor-token=${requestToken}`);
     log.info(`  [${requestId}] Forwarding JWT token as cookie: gitbook-visitor-token`);
 
     // Add LaunchDarkly flags cookie if available
